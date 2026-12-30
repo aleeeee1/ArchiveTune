@@ -36,11 +36,14 @@ import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiNetworkConfigu
 import moe.rukamori.archivetune.utils.YTPlayerUtils
 import moe.rukamori.archivetune.utils.dataStore
 import moe.rukamori.archivetune.utils.potoken.BotGuardTokenGenerator
+import moe.rukamori.archivetune.utils.potoken.BrokenWebViewException
+import moe.rukamori.archivetune.utils.potoken.PoTokenException
 import moe.rukamori.archivetune.utils.toPlaybackAuthState
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import timber.log.Timber
 import java.io.InterruptedIOException
 import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -99,6 +102,8 @@ class ResolveAudioStreamUseCase
         private val sessionResetMutex = Mutex()
         private val sessionResetRequired = AtomicBoolean(false)
         private val loginContextMutex = Mutex()
+
+        @Volatile private var preferTokenFreeUntilMs = 0L
 
         suspend operator fun invoke(request: AudioStreamRequest): ResolvedAudioStream =
             resolve(request, ResolutionConsumer.PLAYBACK)
@@ -386,6 +391,64 @@ class ResolveAudioStreamUseCase
                     }
                 }
             }
+            // Minting can take tens of seconds to fail, so after a failure the next songs skip it for a while.
+            val tokenFreeFirst = SystemClock.elapsedRealtime() < preferTokenFreeUntilMs
+            if (tokenFreeFirst) {
+                try {
+                    return resolveTokenFree(request, priority)
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    Timber.tag(TAG).w(failure, "Token-free stream failed for %s, minting tokens", request.mediaId)
+                }
+            }
+            return try {
+                resolveWithTokens(request, priority)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                if (failure.isPlaybackTokenFailure()) {
+                    preferTokenFreeUntilMs = SystemClock.elapsedRealtime() + TOKEN_FAILURE_COOLDOWN_MS
+                }
+                if (tokenFreeFirst) throw failure
+                Timber.tag(TAG).w(failure, "Stream with tokens failed for %s, trying without", request.mediaId)
+                try {
+                    resolveTokenFree(request, priority)
+                } catch (tokenFreeFailure: Exception) {
+                    if (tokenFreeFailure is CancellationException) throw tokenFreeFailure
+                    failure.addSuppressed(tokenFreeFailure)
+                    throw failure
+                }
+            }
+        }
+
+        private suspend fun resolveTokenFree(
+            request: AudioStreamRequest,
+            priority: StreamResolutionPriority,
+        ): ResolvedAudioStream =
+            try {
+                youtubeiRepository
+                    .resolve(
+                        request = request.copy(authState = YTPlayerUtils.tokenFreePlaybackAuthState()),
+                        priority = priority,
+                    )
+                    // The tracking URL is signed out; without one the player asks for the account's own.
+                    .copy(playbackTrackingUrl = null)
+            } catch (failure: Exception) {
+                if (failure !is CancellationException) YTPlayerUtils.resetAnonymousFallbackSession()
+                throw failure
+            }
+
+        private fun Throwable.isPlaybackTokenFailure(): Boolean =
+            generateSequence(this) { it.cause }.take(MAX_CAUSE_DEPTH).any {
+                it is PoTokenException ||
+                    it is BrokenWebViewException ||
+                    it is SocketTimeoutException ||
+                    it is YTPlayerUtils.BotDetectionPlaybackException
+            }
+
+        private suspend fun resolveWithTokens(
+            request: AudioStreamRequest,
+            priority: StreamResolutionPriority,
+        ): ResolvedAudioStream {
             return try {
                 resolveWithAuth(request, priority)
             } catch (failure: Exception) {
@@ -554,5 +617,7 @@ class ResolveAudioStreamUseCase
             const val TAG = "AudioStreamResolver"
             const val STREAM_EXPIRY_SAFETY_MS = 60_000L
             const val MAX_CACHE_ENTRIES = 256
+            const val TOKEN_FAILURE_COOLDOWN_MS = 10 * 60_000L
+            const val MAX_CAUSE_DEPTH = 8
         }
     }

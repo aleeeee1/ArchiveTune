@@ -69,6 +69,25 @@ class BotGuardHttpTest {
         }
 
     @Test
+    fun keepsCookieSetByRedirectSoSelfRedirectEnds() =
+        runBlocking {
+            val google =
+                FakeGoogle { request ->
+                    when {
+                        request.header("Cookie").orEmpty().contains("GATE=1") -> ok(request, "challenge page")
+                        else ->
+                            redirect(request, CHALLENGE_PAGE_URL)
+                                .newBuilder()
+                                .addHeader("Set-Cookie", "GATE=1; Domain=.youtube.com; Path=/; Secure")
+                                .build()
+                    }
+                }
+
+            assertEquals("challenge page", google.botGuardHttp().fetch(CHALLENGE_PAGE_URL))
+            assertEquals("SOCS=CAE=; GATE=1", google.requests[1].header("Cookie"))
+        }
+
+    @Test
     fun declaresConsentChoiceOnlyToYouTube() =
         runBlocking {
             val google = FakeGoogle { request -> ok(request, "ok") }

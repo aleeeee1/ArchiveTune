@@ -10,6 +10,7 @@ package moe.rukamori.archivetune.utils.potoken
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Cookie
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -31,14 +32,16 @@ internal class BotGuardHttp(
         var target =
             url.toHttpUrlOrNull()?.takeIf(::isTrusted)
                 ?: throw PoTokenException("Unsupported BotGuard origin ${url.toHttpUrlOrNull()?.host ?: url}")
+        val cookies = mutableListOf<Cookie>()
         repeat(MAX_REDIRECTS + 1) {
-            when (val outcome = exchange(target, jsonBody)) {
+            when (val outcome = exchange(target, jsonBody, cookies)) {
                 is Outcome.Body -> return outcome.text
                 is Outcome.Redirect -> {
                     val location = outcome.location
                     if (jsonBody != null || !isTrusted(location)) {
                         throw PoTokenException("BotGuard request was redirected to ${location.host}")
                     }
+                    cookies += outcome.cookies
                     target = location
                 }
             }
@@ -49,9 +52,10 @@ internal class BotGuardHttp(
     private suspend fun exchange(
         url: HttpUrl,
         jsonBody: String?,
+        cookies: List<Cookie>,
     ): Outcome =
         suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(request(url, jsonBody))
+            val call = client.newCall(request(url, jsonBody, cookies))
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(
                 object : Callback {
@@ -76,7 +80,7 @@ internal class BotGuardHttp(
     private fun outcomeOf(response: Response): Outcome {
         val location = response.header("Location")?.let(response.request.url::resolve)
         return when {
-            response.isRedirect && location != null -> Outcome.Redirect(location)
+            response.isRedirect && location != null -> Outcome.Redirect(location, Cookie.parseAll(response.request.url, response.headers))
             response.code == 200 -> Outcome.Body(response.body.string())
             else -> throw PoTokenException("BotGuard HTTP ${response.code}")
         }
@@ -85,6 +89,7 @@ internal class BotGuardHttp(
     private fun request(
         url: HttpUrl,
         jsonBody: String?,
+        cookies: List<Cookie>,
     ): Request =
         Request
             .Builder()
@@ -93,9 +98,15 @@ internal class BotGuardHttp(
             .header("Accept", "*/*")
             .header("Accept-Language", "en-US,en;q=0.7")
             .apply {
+                val sent = linkedMapOf<String, String>()
                 if (url.host == YOUTUBE_DOMAIN || url.host.endsWith(".$YOUTUBE_DOMAIN")) {
-                    header("Cookie", CONSENT_COOKIE)
+                    sent[CONSENT_COOKIE_NAME] = CONSENT_COOKIE_VALUE
                 }
+                // A redirect that sets a cookie and points back here loops forever if the cookie is dropped.
+                cookies
+                    .filter { it.matches(url) && it.expiresAt > System.currentTimeMillis() }
+                    .forEach { sent[it.name] = it.value }
+                if (sent.isNotEmpty()) header("Cookie", sent.entries.joinToString("; ") { "${it.key}=${it.value}" })
                 if (jsonBody != null) {
                     header("Content-Type", "application/json+protobuf")
                     header("x-goog-api-key", API_KEY)
@@ -113,6 +124,7 @@ internal class BotGuardHttp(
 
         data class Redirect(
             val location: HttpUrl,
+            val cookies: List<Cookie>,
         ) : Outcome
     }
 
@@ -120,7 +132,8 @@ internal class BotGuardHttp(
         const val MAX_REDIRECTS = 5
         private const val API_KEY = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw"
         private const val YOUTUBE_DOMAIN = "youtube.com"
-        private const val CONSENT_COOKIE = "SOCS=CAE="
+        private const val CONSENT_COOKIE_NAME = "SOCS"
+        private const val CONSENT_COOKIE_VALUE = "CAE="
         private val TRUSTED_HOSTS = setOf("www.youtube.com", "www.google.com", "www.gstatic.com")
     }
 }

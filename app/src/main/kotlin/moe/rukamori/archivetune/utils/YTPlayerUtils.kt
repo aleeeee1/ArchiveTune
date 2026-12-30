@@ -411,6 +411,17 @@ object YTPlayerUtils {
         return resolvedAuthState.withGeneratedPoTokens(videoId, mintRequiredYoutubeiPoTokens(videoId, resolvedAuthState))
     }
 
+    /** Signed-out session for clients that need no PO token. Never runs BotGuard. */
+    suspend fun tokenFreePlaybackAuthState(): PlaybackAuthState =
+        youtubeiVisitorMutex.withLock {
+            val visitorData =
+                anonymousFallbackVisitorData?.takeIf(String::isNotBlank)
+                    ?: YouTube.visitorData().getOrThrow().trim().takeIf(String::isNotBlank)
+                    ?: throw IllegalStateException("YouTube returned empty playback visitor data")
+            anonymousFallbackVisitorData = visitorData
+            PlaybackAuthState.EMPTY.copy(visitorData = visitorData).normalized()
+        }
+
     suspend fun mintYoutubeiPoTokens(
         videoId: String,
         authState: PlaybackAuthState,
