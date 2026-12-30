@@ -10,7 +10,6 @@ package moe.rukamori.archivetune.utils.potoken
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.Cookie
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -32,7 +31,7 @@ internal class BotGuardHttp(
         var target =
             url.toHttpUrlOrNull()?.takeIf(::isTrusted)
                 ?: throw PoTokenException("Unsupported BotGuard origin ${url.toHttpUrlOrNull()?.host ?: url}")
-        val cookies = mutableListOf<Cookie>()
+        val cookies = linkedMapOf(CONSENT_COOKIE_NAME to CONSENT_COOKIE_VALUE)
         repeat(MAX_REDIRECTS + 1) {
             when (val outcome = exchange(target, jsonBody, cookies)) {
                 is Outcome.Body -> return outcome.text
@@ -41,6 +40,7 @@ internal class BotGuardHttp(
                     if (jsonBody != null || !isTrusted(location)) {
                         throw PoTokenException("BotGuard request was redirected to ${location.host}")
                     }
+                    // A redirect that sets a cookie and points back here loops forever if the cookie is dropped.
                     cookies += outcome.cookies
                     target = location
                 }
@@ -52,7 +52,7 @@ internal class BotGuardHttp(
     private suspend fun exchange(
         url: HttpUrl,
         jsonBody: String?,
-        cookies: List<Cookie>,
+        cookies: Map<String, String>,
     ): Outcome =
         suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request(url, jsonBody, cookies))
@@ -80,7 +80,7 @@ internal class BotGuardHttp(
     private fun outcomeOf(response: Response): Outcome {
         val location = response.header("Location")?.let(response.request.url::resolve)
         return when {
-            response.isRedirect && location != null -> Outcome.Redirect(location, Cookie.parseAll(response.request.url, response.headers))
+            response.isRedirect && location != null -> Outcome.Redirect(location, youTubeCookies(response))
             response.code == 200 -> Outcome.Body(response.body.string())
             else -> throw PoTokenException("BotGuard HTTP ${response.code}")
         }
@@ -89,7 +89,7 @@ internal class BotGuardHttp(
     private fun request(
         url: HttpUrl,
         jsonBody: String?,
-        cookies: List<Cookie>,
+        cookies: Map<String, String>,
     ): Request =
         Request
             .Builder()
@@ -98,15 +98,9 @@ internal class BotGuardHttp(
             .header("Accept", "*/*")
             .header("Accept-Language", "en-US,en;q=0.7")
             .apply {
-                val sent = linkedMapOf<String, String>()
-                if (url.host == YOUTUBE_DOMAIN || url.host.endsWith(".$YOUTUBE_DOMAIN")) {
-                    sent[CONSENT_COOKIE_NAME] = CONSENT_COOKIE_VALUE
+                if (isYouTube(url)) {
+                    header("Cookie", cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
                 }
-                // A redirect that sets a cookie and points back here loops forever if the cookie is dropped.
-                cookies
-                    .filter { it.matches(url) && it.expiresAt > System.currentTimeMillis() }
-                    .forEach { sent[it.name] = it.value }
-                if (sent.isNotEmpty()) header("Cookie", sent.entries.joinToString("; ") { "${it.key}=${it.value}" })
                 if (jsonBody != null) {
                     header("Content-Type", "application/json+protobuf")
                     header("x-goog-api-key", API_KEY)
@@ -114,6 +108,20 @@ internal class BotGuardHttp(
                     post(jsonBody.toRequestBody())
                 }
             }.build()
+
+    private fun youTubeCookies(response: Response): Map<String, String> =
+        if (!isYouTube(response.request.url)) {
+            emptyMap()
+        } else {
+            response
+                .headers("Set-Cookie")
+                .map { it.substringBefore(';') }
+                .associate { it.substringBefore('=').trim() to it.substringAfter('=', "").trim() }
+                .filter { (name, value) -> name.isNotEmpty() && value.isNotEmpty() }
+        }
+
+    private fun isYouTube(url: HttpUrl): Boolean =
+        url.host == YOUTUBE_DOMAIN || url.host.endsWith(".$YOUTUBE_DOMAIN")
 
     private fun isTrusted(url: HttpUrl): Boolean = url.isHttps && url.host in TRUSTED_HOSTS
 
@@ -124,7 +132,7 @@ internal class BotGuardHttp(
 
         data class Redirect(
             val location: HttpUrl,
-            val cookies: List<Cookie>,
+            val cookies: Map<String, String>,
         ) : Outcome
     }
 
